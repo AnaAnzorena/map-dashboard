@@ -1,0 +1,389 @@
+---
+title: ""
+output: html_document
+date: "2024-04-21"
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r, echo=FALSE,message=FALSE, warning=FALSE}
+library(shiny)
+library(leaflet)
+library(sf)
+library(dplyr)
+library(readxl)
+library(tidyverse)
+library(kableExtra)
+
+# Load your data and preprocess it outside the server function to improve performance
+
+zip_shapefile <- st_read('my_shapefile_RENO.gpkg', quiet = TRUE)
+
+# Read the data
+df <- read_excel("od_20240409_reno_nv_weighted_reportmaterials.xlsx", sheet = 1)
+df2 <- read_excel("od_20240409_reno_nv_weighted_reportmaterials.xlsx", sheet = 3)
+df3<-read_excel("od_20240409_reno_nv_weighted_reportmaterials.xlsx", sheet = 4)
+
+# Pre-processing steps
+#df2 <- df2 %>% filter(!`FIELD NAME` %in% c("DATE_TYPE","REGION","GET_INFO","DEVICE_ANIMAL"))
+#df3 <- df3 %>% filter(!Columns %in% c("DATE_TYPE","REGION","GET_INFO","DEVICE_ANIMAL"))
+
+# Processing RACE in df
+df<-df%>%
+  mutate(
+    RACE = case_when(
+      `RACE [1]` == "Yes" & `RACE [2]` != "Yes" & `RACE [3]` != "Yes" & `RACE [4]` != "Yes" & `RACE [5]` != "Yes" ~ "American Indian / Alaskan Native",
+      `RACE [2]` == "Yes" & `RACE [1]` != "Yes" & `RACE [3]` != "Yes" & `RACE [4]` != "Yes" & `RACE [5]` != "Yes" ~ "Black / African-American",
+      `RACE [3]` == "Yes" & `RACE [1]` != "Yes" & `RACE [2]` != "Yes" & `RACE [4]` != "Yes" & `RACE [5]` != "Yes" ~ "Asian",
+      `RACE [4]` == "Yes" & `RACE [1]` != "Yes" & `RACE [2]` != "Yes" & `RACE [3]` != "Yes" & `RACE [5]` != "Yes" ~ "White",
+      `RACE [5]` == "Yes" & `RACE [1]` != "Yes" & `RACE [2]` != "Yes" & `RACE [3]` != "Yes" & `RACE [4]` != "Yes" ~ "Native Hawaiian / Pacific Islander",
+      TRUE ~ "Other"))
+
+# Creating new rows for df3
+new_rows <- tibble(
+  `S No` = rep(NA, 5),  # Adjusted the number of new rows to 5 to match the available RACE columns
+  Columns = paste0("RACE [", c(1:5), "]"),  # Excluded RACE [5] from the sequence
+  `Want Table and Chart?` = rep("Linked Weight Factor", 5)  # Adjusted the repetition to 5
+)
+
+# Step 1: Create a mapping vector
+rename_vector <- setNames(df2$DESCRIPTION, df2$`FIELD NAME`)
+
+# Step 2: Filter the mapping vector to include only those names that are present in df
+# and exclude 'LINKED_WGHT_FCTR'
+
+filtered_rename_vector <- rename_vector[names(rename_vector) %in% names(df) & !(names(rename_vector) %in% c("LINKED_WGHT_FCTR", "UNLINKED_WGHT_FCTR"))]
+
+
+# Loop through each name in the mapping vector and rename columns in df
+for(i in names(filtered_rename_vector)) {
+ if(i %in% names(df)) {
+    names(df)[names(df) == i] <- filtered_rename_vector[i]
+ }}
+
+# Append new rows to df3 and apply filters
+df3 <- bind_rows(df3, new_rows) %>% 
+ filter(!is.na(`Want Table and Chart?`) | Columns == "ROUTE_DIRECTION") #%>%
+#  filter(!is.na(`S No`)) 
+
+df3 <- df3 %>% filter(!Columns %in% c("RACE [1]", "RACE [2]", "RACE [3]", "RACE [4]", "RACE [5]"))
+
+
+# Modify column names in df3, but keep LINKED_WGHT_FCTR unchanged
+df3$Columns <- sapply(df3$Columns, function(x) {
+  if(is.na(x)) {
+    return(NA)
+  } else if(x == "LINKED_WGHT_FCTR" || x == "UNLINKED_WGHT_FCTR") {
+   return(x)
+ } else {
+   return(ifelse(x %in% names(rename_vector), rename_vector[x], x))
+  }
+})
+
+
+df <- df %>%
+  select(-4)
+
+# Extract the final columns vector
+columns <- df3 %>% pull(Columns)
+
+ui <- fluidPage(
+  titlePanel("RENO ROADS 2023 OD SURVEY"),
+  sidebarLayout(
+    sidebarPanel(
+      selectInput("selectedVariable", "Choose a variable:", 
+                  choices = setNames(columns, columns)),  # Dropdown menu options
+      radioButtons("weightingFactor", "Choose Weighting Factor:",
+                   choices = list("Linked Weight Factor" = "LINKED_WGHT_FCTR",
+                                  "Unlinked Weight Factor" = "UNLINKED_WGHT_FCTR")),  # Radio buttons for weighting factor
+      uiOutput("dynamicCheckboxes"),  # Dynamic checkboxes for categories
+      tableOutput("weighted_summary")  # Table to display weighted percentages
+    ),
+    mainPanel(
+      tabsetPanel(
+        tabPanel("Home", leafletOutput("map_home")),
+        tabPanel("Origin", leafletOutput("map_origin")),
+        tabPanel("Destination", leafletOutput("map_destination"))
+      )
+    )
+  )
+)
+
+
+
+# Server
+server <- function(input, output) {
+
+  # Render dynamic checkboxes based on selected variable
+ output$dynamicCheckboxes <- renderUI({
+  # Extract unique categories for the selected variable
+  categories <- unique(df[[input$selectedVariable]])
+  
+  # Define ordered levels based on the selected variable
+  ordered_levels <- switch(input$selectedVariable,
+   "How many buses/trains did you travel on BEFORE you boarded" = c("(0) None", "(1) One", "(2) Two", "(3) Three"),
+    "How many buses/trains will you ride AFTER you get off" = c("(0) None", "(1) One", "(2) Two", "(3) Three"),
+    "Including YOU, how many people age 18 and over live in your household?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)"),
+    "Including YOU, how many people live in your household?" = c("One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)", "-"),
+    "Including YOU, how many people in your household are employed full or part-time?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)", "Refused/No Answer"),
+    "Which of the following BEST describes your TOTAL ANNUAL HOUSEHOLD INCOME in 2022 before taxes?" = c("Less than $10,000", "$10,000 - $14,999", "$15,000 - $19,999", "$20,000 - $24,999", "$25,000 - $29,999", "$30,000 - $34,999", "$35,000 - $39,999", "$40,000 - $44,999", "$45,000 - $49,999", "$50,000 - $54,999", "$55,000 - $59,999", "$60,000 - $64,999", "$65,000 - $69,999", "$70,000 - $74,999", "$75,000 - $79,999", "$80,000 - $99,999", "$100,000 - $124,999", "$125,000 - $149,999", "$150,000 - $199,999", "More than $200,000", "Refused/No Answer"),
+    "How many vehicles (cars, trucks, or motorcycles) are available to your household?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)", "-"),
+    "Total number of in-system transfers" = c("0", "1", "2", "-"),
+    "What is your age?" = c("Under 18", "18 - 24", "25 - 34", "35 - 44", "45 - 54", "55 - 64","65+	131"),
+    "On average, how many days a week do you use public transportation?" = c("Less than once a month", "Once a month", "One", "Two", "Three", "Four", "Five", "Six", "Seven"),
+    "How many other persons are traveling with you on this trip?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Nine (9)"),
+    "How many of these are household members?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)"),
+    "How would you rate your overall satisfaction with COTA?" = c("1 - Very Dissatisfied", "2", "3", "4", "5", "6", "7 - Very Satisfied"),
+    "How many people (including yourself) are traveling in your group for this one-way trip?From" = c("One (1)", "Two (2)", "Three (3)", "Five (5)", "Nine (9)", "Ten or more (10+)"),
+    "In the past year, how often did you use RTC public transportation services?" = c("This is my first time", "1-11 days/year", "1-3 days/month", "1-2 days/week", "3-4 days/week", "5-7 days/week"),
+    "Prior to COVID-19, how often did you use RTC public transportation services?" = c("Never", "1-11 days/year", "1-3 days/month", "1-2 days/week", "3-4 days/week", "5-7 days/week"),
+    "Including YOU, how many people (over age 15) in your household are employed full or part-time?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Ten or More (10+)"),
+    categories # Default case when input$selectedVariable doesn't match any of the above
+  )
+  
+  # Use ordered levels if they were defined; otherwise, fall back to unique categories
+  choices <- if (is.character(ordered_levels)) {
+    ordered_levels[ordered_levels %in% categories]
+  } else {
+    setNames(categories, categories)
+  }
+
+  # Create checkboxes for each category with the reordered choices
+  checkboxGroupInput("selectedCategories", "Select Categories:", choices = choices, selected = choices)
+})
+
+
+  # Use a reactive expression to filter data based on checked categories
+ filtered_data <- reactive({
+  df %>%
+    filter(.data[[input$selectedVariable]] %in% input$selectedCategories)
+})
+
+ 
+ 
+output$map_home <- renderLeaflet({
+  # Use selected weighting factor
+  weight_factor <- input$weightingFactor
+  
+  # Filter ZIP codes based on df using `HOME_ADDRESS [ZIP]`
+  CODES_HOME <- filtered_data() %>%
+    count(`Respondent's home zip code`) %>%
+    pull(`Respondent's home zip code`)
+    
+  ZIP_HOME <- zip_shapefile %>%
+    filter(GEOID10 %in% CODES_HOME) %>%
+    mutate(GEOID10 = as.character(GEOID10)) 
+    
+#    ZIP_HOME <- st_transform(ZIP_HOME, crs = 4326)
+    
+    # Summarize the weighted percentages by ZIP code and the selected variable for home
+    weighted_percentages_home <- filtered_data() %>%
+      group_by(`Respondent's home zip code`, !!sym(input$selectedVariable)) %>%
+    summarize(Weighted_Sum = sum(!!sym(weight_factor), na.rm = TRUE), .groups = "drop") %>%
+      group_by(`Respondent's home zip code`) %>%
+      mutate(Total_Weight_by_ZIP = sum(Weighted_Sum, na.rm = TRUE)) %>%
+      mutate(Percentage = (Weighted_Sum / Total_Weight_by_ZIP) * 100) %>%
+      ungroup() %>%
+      arrange(`Respondent's home zip code`) %>%
+      mutate(GEOID10 = as.character(`Respondent's home zip code`))  # Convert to character for joining
+    
+    # Create a summary for each ZIP code for home
+summary_data_home <- weighted_percentages_home %>%
+  group_by(GEOID10) %>%
+  summarize(
+    Popup_Info = paste0("zip: ", GEOID10, "<br>",
+                        paste(!!sym(input$selectedVariable), round(Percentage, 2), "%", collapse = "<br>")),
+    .groups = 'drop'
+  )
+
+
+    
+    # Merge the summary data with the spatial data for home
+    map_data_home <- left_join(ZIP_HOME, summary_data_home, by = "GEOID10")
+    
+    # Generate the leaflet map for home
+    leaflet(map_data_home) %>%
+      addProviderTiles(providers$CartoDB.Positron) %>%
+      addPolygons(
+        fillColor = "blue",
+        fillOpacity = 0.7,
+        weight = 1,
+        color = "#FFFFFF",
+        popup = ~Popup_Info
+      )
+  })
+ 
+ 
+ 
+ 
+  # Map based on Origin Address ZIP
+ output$map_origin <- renderLeaflet({
+  # Use selected weighting factor from the radio button input
+  weight_factor <- input$weightingFactor
+
+  # Filter ZIP codes based on df using `ORIGIN_ADDRESS [ZIP]`
+  CODES_ORIGIN <- filtered_data() %>%
+    count(`Respondent's origin zip code`) %>%
+    pull(`Respondent's origin zip code`)
+  
+  ZIP_ORIGIN <- zip_shapefile %>%
+    filter(GEOID10 %in% CODES_ORIGIN) %>%
+    mutate(GEOID10 = as.numeric(GEOID10))
+  
+  ZIP_ORIGIN <- st_transform(ZIP_ORIGIN, crs = 4326)
+  
+  # Summarize the weighted percentages by ZIP code and the selected variable for origin
+  weighted_percentages_origin <- filtered_data() %>%
+    group_by(`Respondent's origin zip code`, !!sym(input$selectedVariable)) %>%
+    summarize(Weighted_Sum = sum(!!sym(weight_factor), na.rm = TRUE), .groups = "drop") %>%
+    group_by(`Respondent's origin zip code`) %>%
+    mutate(Total_Weight_by_ZIP = sum(Weighted_Sum, na.rm = TRUE)) %>%
+    mutate(Percentage = (Weighted_Sum / Total_Weight_by_ZIP) * 100) %>%
+    ungroup() %>%
+    arrange(`Respondent's origin zip code`) %>%
+    rename(GEOID10 = `Respondent's origin zip code`)
+    
+    # Create a summary for each ZIP code for origin
+summary_data_origin <- weighted_percentages_origin %>%
+  group_by(GEOID10) %>%
+  summarize(
+    Popup_Info = paste0("zip: ", GEOID10, "<br>",
+                        paste(!!sym(input$selectedVariable), round(Percentage, 2), "%", collapse = "<br>")),
+    .groups = 'drop'
+  )
+
+    
+    # Merge the summary data with the spatial data for origin
+    map_data_origin <- left_join(ZIP_ORIGIN, summary_data_origin, by = "GEOID10")
+    
+    # Generate the leaflet map for origin
+    leaflet(map_data_origin) %>%
+      addProviderTiles(providers$CartoDB.Positron) %>%
+      addPolygons(
+        fillColor = "green",
+        fillOpacity = 0.7,
+        weight = 1,
+        color = "#FFFFFF",
+        popup = ~Popup_Info
+      )
+  })
+  
+ output$map_destination <- renderLeaflet({
+  # Use selected weighting factor from the radio button input
+  weight_factor <- input$weightingFactor
+
+  # Filter ZIP codes based on df but use `DESTIN_ADDRESS [ZIP]` instead
+  CODES_DEST <- filtered_data() %>%
+    count(`Respondent's destination zip code`) %>%
+    pull(`Respondent's destination zip code`)
+  
+  ZIP_DEST <- zip_shapefile %>%
+    filter(GEOID10 %in% CODES_DEST) %>%
+    mutate(GEOID10 = as.numeric(GEOID10))
+  
+  ZIP_DEST <- st_transform(ZIP_DEST, crs = 4326)
+  
+  # Summarize the weighted percentages by ZIP code and the selected variable
+  weighted_percentages_dest <- filtered_data() %>%
+    group_by(`Respondent's destination zip code`, !!sym(input$selectedVariable)) %>%
+    summarize(Weighted_Sum = sum(!!sym(weight_factor), na.rm = TRUE), .groups = "drop") %>%
+    group_by(`Respondent's destination zip code`) %>%
+    mutate(Total_Weight_by_ZIP = sum(Weighted_Sum, na.rm = TRUE)) %>%
+    mutate(Percentage = (Weighted_Sum / Total_Weight_by_ZIP) * 100) %>%
+    ungroup() %>%
+    arrange(`Respondent's destination zip code`) %>%
+    rename(GEOID10 = `Respondent's destination zip code`)
+    
+    # Create a summary for each ZIP code
+summary_data_dest <- weighted_percentages_dest %>%
+  group_by(GEOID10) %>%
+  summarize(
+    Popup_Info = paste0("zip: ", GEOID10, "<br>",
+                        paste(!!sym(input$selectedVariable), round(Percentage, 2), "%", collapse = "<br>")),
+    .groups = 'drop'
+  )
+
+    
+    # Merge the summary data with the spatial data
+    map_data_dest <- left_join(ZIP_DEST, summary_data_dest, by = "GEOID10")
+    
+    # Generate the leaflet map for destination
+    leaflet(map_data_dest) %>%
+      addProviderTiles(providers$CartoDB.Positron) %>%
+      addPolygons(
+        fillColor = "red",
+        fillOpacity = 0.7,
+        weight = 1,
+        color = "#FFFFFF",
+        popup = ~Popup_Info
+      )
+ }) 
+    
+    
+
+  
+output$weighted_summary <- renderUI({
+  # Define the ordered levels based on the selected variable
+  
+    weight_factor <- input$weightingFactor
+
+  
+  ordered_levels <- switch(input$selectedVariable,
+"How many buses/trains did you travel on BEFORE you boarded" = c("(0) None", "(1) One", "(2) Two", "(3) Three"),
+    "How many buses/trains will you ride AFTER you get off" = c("(0) None", "(1) One", "(2) Two", "(3) Three"),
+    "Including YOU, how many people age 18 and over live in your household?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)"),
+    "Including YOU, how many people live in your household?" = c("One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)", "-"),
+    "Including YOU, how many people in your household are employed full or part-time?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)", "Refused/No Answer"),
+    "Which of the following BEST describes your TOTAL ANNUAL HOUSEHOLD INCOME in 2022 before taxes?" = c("Less than $10,000", "$10,000 - $14,999", "$15,000 - $19,999", "$20,000 - $24,999", "$25,000 - $29,999", "$30,000 - $34,999", "$35,000 - $39,999", "$40,000 - $44,999", "$45,000 - $49,999", "$50,000 - $54,999", "$55,000 - $59,999", "$60,000 - $64,999", "$65,000 - $69,999", "$70,000 - $74,999", "$75,000 - $79,999", "$80,000 - $99,999", "$100,000 - $124,999", "$125,000 - $149,999", "$150,000 - $199,999", "More than $200,000", "Refused/No Answer"),
+    "How many vehicles (cars, trucks, or motorcycles) are available to your household?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Eight (8)", "Nine (9)", "Ten or More (10+)", "-"),
+    "Total number of in-system transfers" = c("0", "1", "2", "-"),
+    "What is your age?" = c("Under 18", "18 - 24", "25 - 34", "35 - 44", "45 - 54", "55 - 64","65+	131"),
+    "On average, how many days a week do you use public transportation?" = c("Less than once a month", "Once a month", "One", "Two", "Three", "Four", "Five", "Six", "Seven"),
+    "How many other persons are traveling with you on this trip?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Nine (9)"),
+    "How many of these are household members?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)"),
+    "How would you rate your overall satisfaction with COTA?" = c("1 - Very Dissatisfied", "2", "3", "4", "5", "6", "7 - Very Satisfied"),
+    "How many people (including yourself) are traveling in your group for this one-way trip?From" = c("One (1)", "Two (2)", "Three (3)", "Five (5)", "Nine (9)", "Ten or more (10+)"),
+    "In the past year, how often did you use RTC public transportation services?" = c("This is my first time", "1-11 days/year", "1-3 days/month", "1-2 days/week", "3-4 days/week", "5-7 days/week"),
+    "Prior to COVID-19, how often did you use RTC public transportation services?" = c("Never", "1-11 days/year", "1-3 days/month", "1-2 days/week", "3-4 days/week", "5-7 days/week"),
+    "Including YOU, how many people (over age 15) in your household are employed full or part-time?" = c("None (0)", "One (1)", "Two (2)", "Three (3)", "Four (4)", "Five (5)", "Six (6)", "Seven (7)", "Ten or More (10+)"),
+    NULL  # Default to NULL if the variable is not specified above
+  )
+
+  # Assuming 'weighted_percentages_df' is already calculated based on the selected variable
+  weighted_percentages_df <- filtered_data() %>%
+    {
+      if (!is.null(ordered_levels)) {
+        mutate(., !!sym(input$selectedVariable) := factor(!!sym(input$selectedVariable), levels = ordered_levels))
+      } else {
+        .
+      }
+    } %>%
+    group_by(!!sym(input$selectedVariable)) %>%
+    summarize(Weighted_Sum = sum(!!sym(weight_factor), na.rm = TRUE), .groups = "drop") %>%
+    mutate(Total_Weight_by_ZIP = sum(Weighted_Sum, na.rm = TRUE)) %>%
+    mutate(Percentage = round((Weighted_Sum / Total_Weight_by_ZIP) * 100, 2)) %>%
+    select(-Total_Weight_by_ZIP, -Weighted_Sum)
+
+  # Generate the table using kable and kable_styling
+  table <- weighted_percentages_df %>%
+    kable("html", caption = "Weighted Percentages Table") %>%
+    kable_styling("striped", full_width = F)
+
+  HTML(table)  # Use HTML() to render the table as HTML
+})
+
+}  
+  
+# Run the app
+shinyApp(ui = ui, server = server, options = list(height = 1080, width = 1080))
+
+```
+
+
+
+
+
+
